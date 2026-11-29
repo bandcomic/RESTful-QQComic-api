@@ -5,6 +5,7 @@ import logging
 from runtime import http as requests
 from runtime import create_app, public_url, memoize, serve, ApiError
 import re
+import hashlib
 import struct
 from py_mini_racer import MiniRacer
 import json
@@ -388,6 +389,15 @@ class ComicParser:
         return {"error": "达到最大重试次数"}
 
 
+def chapter_cid(chapter):
+    match = re.search(r"/cid/(\d+)", chapter.get("link", ""))
+    return match.group(1) if match else str(chapter.get("number", ""))
+
+
+def pictures_hash(urls):
+    return hashlib.sha256("|".join(urls).encode()).hexdigest()[:16]
+
+
 # 同时，在获取章节图片数据的部分，修改图片URL为代理URL
 def get_proxy_image_url(original_url, number=0):
     """生成图片代理URL"""
@@ -605,7 +615,8 @@ def get_config():
             "photoPath": "/photo/<id>/chapter/<chapter>",
             "searchPath": "/search/<text>/<page>",
             "type": "qqcomic",
-            "idType": "numeric"
+            "idType": "numeric",
+            "lvgl": True
         }
     }
     return jsonify(config)
@@ -639,7 +650,7 @@ def get_comic_info(comic_id: str):
             "page_count": 0,
             "views": info.get("popularity", "0"),
             "rate": rate,
-            "cover": f"{public_url()}/comic/{comic_id}/cover" if cover_url else "",
+            "cover": f"{public_url()}/image/cover/{comic_id}/cover.jpg" if cover_url else "",
             "tags": info.get("tags", []),
             "total_chapters": info.get("total_chapters", 0)
         }
@@ -706,6 +717,41 @@ def chapter_page_image(comic_id: str, chapter_number: int, page: str):
     return serve(["page", comic_id, chapter_number, page_num], load, 600)
 
 
+def fetch_page_bytes(url):
+    if not is_allowed_image_url(url):
+        raise ApiError(502, "上游图片地址非法")
+    resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://ac.qq.com/"}, timeout=20)
+    if resp.status_code != 200:
+        raise ApiError(502, "图片下载失败")
+    return resp.content
+
+
+@app.get("/image/cover/<comic_id>/<filename>")
+def stable_cover(comic_id, filename):
+    return comic_cover(comic_id)
+
+
+@app.get("/image/chapter/<comic_id>/<cid>/<content_hash>/<path:page>")
+def stable_chapter_page(comic_id, cid, content_hash, page):
+    comic_info = ComicParser.get_comic_info(comic_id)
+    if "error" in comic_info:
+        raise ApiError(500, comic_info.get("error", "获取漫画失败"))
+    target_chapter = next((chapter for chapter in comic_info.get("chapters", []) if chapter_cid(chapter) == cid), None)
+    if not target_chapter:
+        raise ApiError(404, "章节不存在")
+    images_data = ComicParser.get_chapter_images(target_chapter["link"], request.headers.get("Cookie") or None)
+    if not images_data.get("success"):
+        raise ApiError(500, images_data.get("error", "获取图片失败"))
+    pictures = [pic["url"] for pic in images_data.get("data", {}).get("picture", []) if pic.get("url")]
+    if pictures_hash(pictures) != content_hash:
+        raise ApiError(404, "图片内容版本已变更，请重新获取章节列表")
+    match = re.match(r"^(\d+)", page or "")
+    if not match or not 1 <= int(match.group(1)) <= len(pictures):
+        raise ApiError(404, "页面不存在")
+    page_num = int(match.group(1))
+    return serve(["stable-page", comic_id, cid, content_hash, page_num], lambda: fetch_page_bytes(pictures[page_num - 1]), 600)
+
+
 @app.route("/photo/<comic_id>/chapter/<int:chapter_number>", methods=["GET", "POST"])
 def get_specific_chapter(comic_id: str, chapter_number: int):
     """获取特定章节图片信息"""
@@ -738,12 +784,14 @@ def get_specific_chapter(comic_id: str, chapter_number: int):
             return jsonify({"error": images_data.get("error", "获取图片失败")}), 500
 
         chapter_data = images_data.get("data", {})
-        pictures = chapter_data.get("picture", [])
-        page_count = len([p for p in pictures if p.get("url")])
+        pictures = [pic["url"] for pic in chapter_data.get("picture", []) if pic.get("url")]
+        page_count = len(pictures)
+        token = pictures_hash(pictures)
+        cid = chapter_cid(target_chapter)
         api_url = public_url()
 
         images = [
-            {"url": f"{api_url}/photo/{comic_id}/chapter/{chapter_number}/{page}.jpg"}
+            {"url": f"{api_url}/image/chapter/{comic_id}/{cid}/{token}/{page}.jpg"}
             for page in range(1, page_count + 1)
         ]
 
@@ -781,7 +829,7 @@ def search_comics(value: str = "", client_page: Optional[int] = 1):
             results.append({
                 "comic_id": int(cid),
                 "title": comic.get("title", ""),
-                "cover_url": f"{api_url}/comic/{cid}/cover" if cover_url else "",
+                "cover_url": f"{api_url}/image/cover/{cid}/cover.jpg" if cover_url else "",
                 "pages": 0
             })
 
